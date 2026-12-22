@@ -1,1 +1,264 @@
+name: Construire APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Créer le projet
+        run: |
+          mkdir -p app/src/main/java/com/limite/app
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'MaLimite'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.limite.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.limite.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions { encoding 'UTF-8' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="Ma Limite" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Garde" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="limite de temps personnelle"/>
+                  </service>
+                  <receiver android:name=".Demarrage" android:exported="false">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/limite/app/Usage.java <<'EOF'
+          package com.limite.app;
+
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
+          import android.content.Context;
+          import java.util.*;
+
+          class Usage {
+              // Ajoute ou retire des applis ici
+              static final List<String> RESEAUX = Arrays.asList(
+                  "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go",
+                  "com.instagram.android", "com.instagram.lite",
+                  "com.facebook.katana", "com.facebook.lite",
+                  "com.snapchat.android", "com.google.android.youtube",
+                  "com.twitter.android", "com.reddit.frontpage");
+
+              long total;       // millisecondes aujourd'hui
+              String devant;    // appli à l'écran
+
+              static int limiteMinutes() {
+                  int j = Calendar.getInstance().get(Calendar.DAY_OF_WEEK);
+                  return (j == Calendar.SATURDAY || j == Calendar.SUNDAY) ? 120 : 90;
+              }
+
+              static Usage lire(Context c) {
+                  Calendar m = Calendar.getInstance();
+                  m.set(Calendar.HOUR_OF_DAY, 0);
+                  m.set(Calendar.MINUTE, 0);
+                  m.set(Calendar.SECOND, 0);
+                  long fin = System.currentTimeMillis(), depuis = 0;
+                  UsageEvents ev = ((UsageStatsManager) c.getSystemService(Context.USAGE_STATS_SERVICE))
+                      .queryEvents(m.getTimeInMillis(), fin);
+                  Usage u = new Usage();
+                  UsageEvents.Event e = new UsageEvents.Event();
+                  while (ev.getNextEvent(e)) {
+                      int t = e.getEventType();
+                      boolean ouvre = t == 1;
+                      boolean ferme = (t == 2 && e.getPackageName().equals(u.devant)) || t == 16;
+                      if (ouvre || ferme) {
+                          if (u.devant != null && RESEAUX.contains(u.devant)) u.total += e.getTimeStamp() - depuis;
+                          u.devant = ouvre ? e.getPackageName() : null;
+                          depuis = e.getTimeStamp();
+                      }
+                  }
+                  if (u.devant != null && RESEAUX.contains(u.devant)) u.total += fin - depuis;
+                  return u;
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/limite/app/Garde.java <<'EOF'
+          package com.limite.app;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+
+          public class Garde extends Service {
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private View ecran;
+              private final Runnable tour = new Runnable() {
+                  public void run() {
+                      try {
+                          Usage u = Usage.lire(Garde.this);
+                          boolean bloque = u.total >= Usage.limiteMinutes() * 60000L
+                              && u.devant != null && Usage.RESEAUX.contains(u.devant);
+                          if (bloque) montrer(); else cacher();
+                      } catch (Exception ignored) { }
+                      h.postDelayed(this, 2000);
+                  }
+              };
+
+              private void montrer() {
+                  if (ecran != null) return;
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER);
+                  l.setBackgroundColor(Color.BLACK);
+                  TextView t = new TextView(this);
+                  t.setText("Limite atteinte pour aujourd'hui.\nPose le téléphone, à demain !");
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(22);
+                  t.setGravity(Gravity.CENTER);
+                  Button b = new Button(this);
+                  b.setText("Quitter");
+                  b.setOnClickListener(v -> {
+                      startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                          .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      cacher();
+                  });
+                  l.addView(t);
+                  l.addView(b);
+                  ((WindowManager) getSystemService(WINDOW_SERVICE)).addView(l, new WindowManager.LayoutParams(
+                      -1, -1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, 0, PixelFormat.OPAQUE));
+                  ecran = l;
+              }
+
+              private void cacher() {
+                  if (ecran == null) return;
+                  ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(ecran);
+                  ecran = null;
+              }
+
+              public int onStartCommand(Intent i, int f, int id) {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("g", "Limite", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "g")
+                      .setContentTitle("Ma Limite est active")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build());
+                  h.removeCallbacks(tour);
+                  h.post(tour);
+                  return START_STICKY;
+              }
+
+              public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > app/src/main/java/com/limite/app/MainActivity.java <<'EOF'
+          package com.limite.app;
+
+          import android.app.Activity;
+          import android.app.AppOpsManager;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              private TextView info;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(48, 120, 48, 48);
+                  info = new TextView(this);
+                  info.setTextSize(20);
+                  l.addView(info);
+                  bouton(l, "1. Autoriser l'accès à l'utilisation", () ->
+                      startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+                  bouton(l, "2. Autoriser l'affichage par-dessus", () ->
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()))));
+                  bouton(l, "3. Activer la limite", () -> {
+                      if (!usageOk() || !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Fais d'abord les étapes 1 et 2", Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      startForegroundService(new Intent(this, Garde.class));
+                      Toast.makeText(this, "Limite activée", Toast.LENGTH_SHORT).show();
+                  });
+                  setContentView(l);
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+
+              private void bouton(LinearLayout l, String texte, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(texte);
+                  b.setOnClickListener(v -> action.run());
+                  l.addView(b);
+              }
+
+              private boolean usageOk() {
+                  return getSystemService(AppOpsManager.class).checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                      android.os.Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+              }
+
+              protected void onResume() {
+                  super.onResume();
+                  long min = usageOk() ? Usage.lire(this).total / 60000 : 0;
+                  info.setText("Réseaux aujourd'hui : " + min + " min sur " + Usage.limiteMinutes() + " min\n");
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/limite/app/Demarrage.java <<'EOF'
+          package com.limite.app;
+
+          import android.content.*;
+
+          public class Demarrage extends BroadcastReceiver {
+              public void onReceive(Context c, Intent i) {
+                  if (Intent.ACTION_BOOT_COMPLETED.equals(i.getAction()))
+                      c.startForegroundService(new Intent(c, Garde.class));
+              }
+          }
+          EOF
+      - name: Compiler
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MaLimite-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
 
